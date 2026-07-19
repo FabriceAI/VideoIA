@@ -18,10 +18,18 @@ function resolveAsset(src: string): string {
     return src;
   }
   // Strip any file:// prefix
-  const clean = src.replace(/^file:\/\/\/?/, "");
+  // Strip only the "file://" scheme — the third slash IS the start of a Unix
+  // absolute path and must be kept (file:///Users/x → /Users/x).
+  const clean = src.replace(/^file:\/\//, "");
   // Absolute paths (Unix: /foo, Windows: C:\foo or C:/foo) — convert to file:// URI
   // staticFile() only accepts relative paths within public/, so absolute paths must bypass it
-  if (clean.startsWith("/") || /^[A-Za-z]:[\\/]/.test(clean)) {
+  // Unix absolute path already begins with "/" — file:// + path gives the
+  // canonical three-slash form (file:///Users/...). Windows drive paths
+  // need the third slash added explicitly (file:///C:/...).
+  if (clean.startsWith("/")) {
+    return `file://${clean}`;
+  }
+  if (/^[A-Za-z]:[\\/]/.test(clean)) {
     return `file:///${clean.replace(/\\/g, "/")}`;
   }
   return staticFile(clean);
@@ -235,6 +243,9 @@ interface Cut {
   heroSubtitle?: string;
   // Styling overrides
   backgroundColor?: string;
+  /** Inner card surface for comparison scenes — set this when backgroundColor
+   *  is dark, otherwise the card keeps its light default and swallows text. */
+  cardBackgroundColor?: string;
   backgroundImage?: string; // AI-generated or stock image rendered behind the component
   backgroundVideo?: string; // Video clip rendered behind the component (takes priority over backgroundImage)
   backgroundVideoStart?: number; // Seek position in seconds for background video (default 0)
@@ -244,6 +255,8 @@ interface Cut {
   fontSize?: number;
   // Animation & transitions
   animation?: string;
+  /** false → keep the clip's native audio track (default true = muted). */
+  muted?: boolean;
   transition_in?: string;
   transition_out?: string;
   transform?: {
@@ -307,6 +320,9 @@ export interface ExplainerProps {
   cuts: Cut[];
   overlays?: Overlay[];
   captions?: WordCaption[];
+  /** Words per caption page (default 6). Use 1 when each caption entry
+   *  is a full line (e.g. place names) to avoid pages spanning entries. */
+  captionsWordsPerPage?: number;
   audio?: AudioConfig;
 }
 
@@ -396,7 +412,10 @@ const ImageScene: React.FC<{ src: string; animation?: string }> = ({
   // "static" or "none" → just display
 
   return (
-    <AbsoluteFill style={{ overflow: "hidden", background: "#0F172A" }}>
+    // Transparent container: with overlapping cuts, the previous image stays
+    // visible under this scene's spring fade-in — a true image-to-image
+    // crossfade. An opaque background here dips through dark instead.
+    <AbsoluteFill style={{ overflow: "hidden", background: "transparent" }}>
       <Img
         src={resolveAsset(src)}
         style={{
@@ -417,9 +436,10 @@ const ImageScene: React.FC<{ src: string; animation?: string }> = ({
 // Enhanced Video Scene
 // ---------------------------------------------------------------------------
 
-const VideoScene: React.FC<{ src: string; startFrom?: number }> = ({
+const VideoScene: React.FC<{ src: string; startFrom?: number; muted?: boolean }> = ({
   src,
   startFrom = 0,
+  muted = true,
 }) => {
   const frame = useCurrentFrame();
   const { fps, durationInFrames } = useVideoConfig();
@@ -432,7 +452,9 @@ const VideoScene: React.FC<{ src: string; startFrom?: number }> = ({
   });
 
   return (
-    <AbsoluteFill style={{ background: "#0F172A" }}>
+    // Transparent for the same reason as ImageScene: overlapping cuts
+    // crossfade video-to-video instead of dipping through dark.
+    <AbsoluteFill style={{ background: "transparent" }}>
       <OffthreadVideo
         src={resolveAsset(src)}
         startFrom={Math.round(startFrom * fps)}
@@ -442,7 +464,7 @@ const VideoScene: React.FC<{ src: string; startFrom?: number }> = ({
           objectFit: "cover",
           opacity: fadeIn * fadeOut,
         }}
-        muted
+        muted={muted}
       />
       <Vignette />
     </AbsoluteFill>
@@ -589,6 +611,7 @@ const SceneRenderer: React.FC<{ cut: Cut; theme: ThemeConfig }> = ({ cut, theme 
         leftLabel={cut.leftLabel} rightLabel={cut.rightLabel}
         leftValue={cut.leftValue} rightValue={cut.rightValue}
         title={cut.title} backgroundColor={bgColor} textColor={textColor}
+        cardBackgroundColor={cut.cardBackgroundColor}
       />
     );
   }
@@ -627,6 +650,7 @@ const SceneRenderer: React.FC<{ cut: Cut; theme: ThemeConfig }> = ({ cut, theme 
         data={cut.chartData} title={cut.title} colors={cut.chartColors || theme.chartColors}
         animationStyle={(cut.chartAnimation as any) || "grow-up"}
         showGrid={cut.showGrid} showValues={cut.showValues} backgroundColor={bgColor}
+        textColor={textColor}
       />
     );
   }
@@ -637,6 +661,7 @@ const SceneRenderer: React.FC<{ cut: Cut; theme: ThemeConfig }> = ({ cut, theme 
         animationStyle={(cut.chartAnimation as any) || "draw"}
         showGrid={cut.showGrid} showMarkers={cut.showMarkers} showLegend={cut.showLegend}
         xLabel={cut.xLabel} yLabel={cut.yLabel} backgroundColor={bgColor}
+        textColor={textColor}
       />
     );
   }
@@ -647,6 +672,7 @@ const SceneRenderer: React.FC<{ cut: Cut; theme: ThemeConfig }> = ({ cut, theme 
         animationStyle={(cut.chartAnimation as any) || "expand"}
         donut={cut.donut} centerLabel={cut.centerLabel} centerValue={cut.centerValue}
         showLegend={cut.showLegend} backgroundColor={bgColor}
+        textColor={textColor}
       />
     );
   }
@@ -655,7 +681,7 @@ const SceneRenderer: React.FC<{ cut: Cut; theme: ThemeConfig }> = ({ cut, theme 
       <KPIGrid
         metrics={cut.chartData} title={cut.title} columns={cut.columns}
         colors={cut.chartColors || theme.chartColors} animationStyle={(cut.chartAnimation as any) || "count-up"}
-        backgroundColor={bgColor}
+        backgroundColor={bgColor} textColor={textColor}
       />
     );
   }
@@ -713,7 +739,11 @@ const SceneRenderer: React.FC<{ cut: Cut; theme: ThemeConfig }> = ({ cut, theme 
   }
 
   if (cut.source && isVideo(cut.source)) {
-    return maybeWrapWithBg(<VideoScene src={cut.source} startFrom={cut.source_in_seconds ?? 0} />);
+    return maybeWrapWithBg(
+      // cut.muted=false keeps the clip's native audio (e.g. Seedance) —
+      // mixed by Remotion with the audio.narration/music layers.
+      <VideoScene src={cut.source} startFrom={cut.source_in_seconds ?? 0} muted={cut.muted ?? true} />
+    );
   }
 
   // Final fallback — try as image if source exists, otherwise show text_card
@@ -813,7 +843,7 @@ export const Explainer: React.FC<ExplainerProps> = (props) => {
       {captions && captions.length > 0 && (
         <CaptionOverlay
           words={captions}
-          wordsPerPage={6}
+          wordsPerPage={props.captionsWordsPerPage ?? 6}
           fontSize={42}
           highlightColor={theme.captionHighlightColor}
           backgroundColor={theme.captionBackgroundColor}

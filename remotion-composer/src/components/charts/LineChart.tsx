@@ -58,8 +58,13 @@ export const LineChart: React.FC<LineChartProps> = ({
   // Chart layout
   const chartLeft = 160;
   const chartRight = 1760;
-  const chartTop = title ? 160 : 100;
-  const chartBottom = showLegend ? 880 : 940;
+  // The legend sits under the title, not at the bottom: burned-in captions
+  // occupy the lower ~120px of frame, and a bottom legend always collided
+  // with them. Reserve headroom instead of footroom.
+  const hasLegend = showLegend && series.length > 1;
+  const legendY = title ? 132 : 74;
+  const chartTop = (title ? 160 : 100) + (hasLegend ? 40 : 0);
+  const chartBottom = 940;
   const chartWidth = chartRight - chartLeft;
   const chartHeight = chartBottom - chartTop;
 
@@ -339,21 +344,33 @@ export const LineChart: React.FC<LineChartProps> = ({
         })}
 
         {/* Legend */}
-        {showLegend && series.length > 1 && (
+        {hasLegend && (
           <g
             opacity={interpolate(frame, [15, 25], [0, 1], {
               extrapolateLeft: "clamp",
               extrapolateRight: "clamp",
             })}
           >
-            {series.map((s, i) => {
-              const color = s.color || colors[i % colors.length];
-              const legendX = 960 - (series.length * 160) / 2 + i * 160;
-              return (
+            {(() => {
+              // Slots used to be a fixed 160px, so any label wider than that
+              // ran straight into the next entry ("Effort pour dormirSommeil
+              // obtenu"). Size each slot from its own label instead.
+              const SWATCH = 24, SWATCH_GAP = 8, ITEM_GAP = 40, CHAR_W = 11;
+              const widths = series.map(
+                (s) => SWATCH + SWATCH_GAP + (s.label?.length ?? 0) * CHAR_W
+              );
+              const totalWidth =
+                widths.reduce((a, b) => a + b, 0) + ITEM_GAP * (series.length - 1);
+              let cursor = 960 - totalWidth / 2;
+              return series.map((s, i) => {
+                const color = s.color || colors[i % colors.length];
+                const legendX = cursor;
+                cursor += widths[i] + ITEM_GAP;
+                return (
                 <g key={`legend-${i}`}>
                   <rect
                     x={legendX}
-                    y={960}
+                    y={legendY}
                     width={24}
                     height={4}
                     rx={2}
@@ -361,7 +378,7 @@ export const LineChart: React.FC<LineChartProps> = ({
                   />
                   <text
                     x={legendX + 32}
-                    y={966}
+                    y={legendY + 6}
                     fill={textColor}
                     fontFamily={fontFamily}
                     fontSize={20}
@@ -370,8 +387,9 @@ export const LineChart: React.FC<LineChartProps> = ({
                     {s.label}
                   </text>
                 </g>
-              );
-            })}
+                );
+              });
+            })()}
           </g>
         )}
       </svg>

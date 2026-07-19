@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -95,14 +96,35 @@ class PiperTTS(BaseTool):
     side_effects = ["writes audio file to output_path"]
     user_visible_verification = ["Listen to generated audio for intelligibility"]
 
-    def get_status(self) -> ToolStatus:
-        if shutil.which("piper"):
-            return ToolStatus.AVAILABLE
+    @staticmethod
+    def _piper_command() -> list[str] | None:
+        """Resolve how to invoke Piper, or None if it isn't installed.
+
+        `piper` is only on PATH when the virtualenv is activated. Agents and
+        scripts routinely call `.venv/bin/python` directly, which does not
+        prepend the venv's bin dir — so also look next to the running
+        interpreter, and fall back to the importable module. Reporting
+        AVAILABLE from an import while execute() shells out to a bare `piper`
+        is how this tool used to fail at render time instead of at preflight.
+        """
+        on_path = shutil.which("piper")
+        if on_path:
+            return [on_path]
+
+        sibling = Path(sys.executable).parent / "piper"
+        if sibling.exists():
+            return [str(sibling)]
+
         try:
             import piper  # noqa: F401
-            return ToolStatus.AVAILABLE
         except ImportError:
-            return ToolStatus.UNAVAILABLE
+            return None
+        return [sys.executable, "-m", "piper"]
+
+    def get_status(self) -> ToolStatus:
+        if self._piper_command():
+            return ToolStatus.AVAILABLE
+        return ToolStatus.UNAVAILABLE
 
     def estimate_cost(self, inputs: dict[str, Any]) -> float:
         return 0.0
@@ -124,9 +146,15 @@ class PiperTTS(BaseTool):
         output_path = Path(inputs.get("output_path", "tts_output.wav"))
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
+        command = self._piper_command()
+        if command is None:
+            return ToolResult(
+                success=False, error="Piper TTS not available. " + self.install_instructions
+            )
+
         proc = subprocess.run(
             [
-                "piper",
+                *command,
                 "--model", inputs.get("model", "en_US-lessac-medium"),
                 "--speaker", str(inputs.get("speaker_id", 0)),
                 "--length-scale", str(inputs.get("length_scale", 1.0)),

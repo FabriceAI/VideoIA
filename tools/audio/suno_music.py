@@ -1,8 +1,12 @@
-"""Suno AI music generation via sunoapi.org REST API.
+"""Suno AI music generation, via sunoapi.org or the Kie.ai gateway.
 
 Generates full songs, instrumentals, and background music. Async flow:
 submit a generation request, poll for completion, download the audio file.
 Each request produces 2 tracks; the tool returns the first by default.
+
+Both gateways expose the same endpoints (/generate, /generate/record-info),
+so only the base URL, the key, and the result envelope differ — sunoapi.org
+returns tracks at data.data, Kie at data.response.sunoData.
 """
 
 from __future__ import annotations
@@ -39,9 +43,11 @@ class SunoMusic(BaseTool):
 
     dependencies = []  # checked dynamically via env var
     install_instructions = (
-        "Set the SUNO_API_KEY environment variable:\n"
-        "  export SUNO_API_KEY=your_key_here\n"
-        "Get a key at https://sunoapi.org/api-key"
+        "Set either of these environment variables:\n"
+        "  SUNO_API_KEY — direct sunoapi.org key (https://sunoapi.org/api-key)\n"
+        "  KIE_API_KEY  — Kie.ai key, which bundles Suno with its video models\n"
+        "                 on one balance (https://kie.ai)\n"
+        "SUNO_API_KEY takes precedence when both are set."
     )
 
     agent_skills = ["music"]
@@ -128,14 +134,33 @@ class SunoMusic(BaseTool):
     ]
 
     _BASE_URL = "https://api.sunoapi.org/api/v1"
+    _KIE_BASE_URL = "https://api.kie.ai/api/v1"
+    _NO_OP_CALLBACK_URL = "https://example.com/no-op-callback"
     _POLL_INTERVAL = 30  # seconds between status checks
     _MAX_WAIT = 300  # 5 minutes max wait
 
+    def _gateway(self) -> tuple[str, str, str] | None:
+        """Resolve (gateway, api_key, base_url).
+
+        Suno is reachable through two gateways that share an identical URL
+        shape (/generate + /generate/record-info). A direct sunoapi.org key
+        wins when present; otherwise a Kie.ai key routes through Kie, which
+        bundles Suno alongside its video models under one balance.
+        """
+        direct = os.environ.get("SUNO_API_KEY")
+        if direct:
+            return ("sunoapi", direct, self._BASE_URL)
+        kie_key = os.environ.get("KIE_API_KEY")
+        if kie_key:
+            return ("kie", kie_key, self._KIE_BASE_URL)
+        return None
+
     def _get_api_key(self) -> str | None:
-        return os.environ.get("SUNO_API_KEY")
+        resolved = self._gateway()
+        return resolved[1] if resolved else None
 
     def get_status(self) -> ToolStatus:
-        if self._get_api_key():
+        if self._gateway():
             return ToolStatus.AVAILABLE
         return ToolStatus.UNAVAILABLE
 
@@ -144,30 +169,32 @@ class SunoMusic(BaseTool):
         return 0.05
 
     def execute(self, inputs: dict[str, Any]) -> ToolResult:
-        api_key = self._get_api_key()
-        if not api_key:
+        resolved = self._gateway()
+        if not resolved:
             return ToolResult(
                 success=False,
                 error="No Suno API key. " + self.install_instructions,
             )
+        gateway, api_key, base_url = resolved
 
         start = time.time()
 
         try:
             # Step 1: Submit generation request
-            task_id = self._submit(inputs, api_key)
+            task_id = self._submit(inputs, api_key, base_url)
 
             # Step 2: Poll for completion
-            result_data = self._poll(task_id, api_key)
+            result_data = self._poll(task_id, api_key, base_url)
 
             # Step 3: Download audio
             track_index = inputs.get("track_index", 0)
-            tracks = result_data.get("data", [])
+            tracks = self._extract_tracks(result_data)
             if not tracks:
                 return ToolResult(success=False, error="Suno returned no tracks.")
 
             track = tracks[min(track_index, len(tracks) - 1)]
-            audio_url = track.get("audio_url")
+            # sunoapi.org returns snake_case; Kie returns camelCase.
+            audio_url = track.get("audio_url") or track.get("audioUrl")
             if not audio_url:
                 return ToolResult(success=False, error="No audio_url in Suno response.")
 
@@ -182,6 +209,7 @@ class SunoMusic(BaseTool):
             success=True,
             data={
                 "provider": "suno",
+                "gateway": gateway,
                 "model": inputs.get("model", "V4"),
                 "prompt": inputs["prompt"],
                 "style": inputs.get("style"),
@@ -199,7 +227,23 @@ class SunoMusic(BaseTool):
             model=f"suno/{inputs.get('model', 'V4')}",
         )
 
-    def _submit(self, inputs: dict[str, Any], api_key: str) -> str:
+    @staticmethod
+    def _extract_tracks(result_data: dict) -> list[dict]:
+        """Pull the track list out of either gateway's response shape.
+
+        sunoapi.org nests them at data.data; Kie at data.response.sunoData.
+        """
+        tracks = result_data.get("data")
+        if isinstance(tracks, list) and tracks:
+            return tracks
+        response = result_data.get("response") or {}
+        if isinstance(response, dict):
+            suno_data = response.get("sunoData")
+            if isinstance(suno_data, list):
+                return suno_data
+        return []
+
+    def _submit(self, inputs: dict[str, Any], api_key: str, base_url: str) -> str:
         """Submit a generation request and return the taskId."""
         import requests
 
@@ -211,7 +255,10 @@ class SunoMusic(BaseTool):
             "model": model,
             "customMode": custom_mode,
             "instrumental": instrumental,
-            "callBackUrl": "",  # no webhook; we poll
+            # We poll rather than wait on a webhook, so no real endpoint is
+            # needed — but Kie rejects an empty callBackUrl with a 422, while
+            # sunoapi.org accepts one. Send a syntactically valid placeholder.
+            "callBackUrl": self._NO_OP_CALLBACK_URL,
         }
 
         if custom_mode:
@@ -222,7 +269,7 @@ class SunoMusic(BaseTool):
             payload["prompt"] = inputs["prompt"][:500]  # description, max 500 chars
 
         response = requests.post(
-            f"{self._BASE_URL}/generate",
+            f"{base_url}/generate",
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
@@ -233,13 +280,20 @@ class SunoMusic(BaseTool):
         response.raise_for_status()
         data = response.json()
 
-        task_id = data.get("data", {}).get("taskId") or data.get("taskId")
+        # Both gateways answer HTTP 200 and signal failure in the body, so a
+        # bare raise_for_status() would let a 422 through as a None deref.
+        if data.get("code") not in (200, None):
+            raise RuntimeError(
+                f"Suno submit rejected: code={data.get('code')} msg={data.get('msg')}"
+            )
+
+        task_id = (data.get("data") or {}).get("taskId") or data.get("taskId")
         if not task_id:
             raise RuntimeError(f"No taskId in Suno response: {data}")
 
         return task_id
 
-    def _poll(self, task_id: str, api_key: str) -> dict:
+    def _poll(self, task_id: str, api_key: str, base_url: str) -> dict:
         """Poll for task completion and return the result data."""
         import requests
 
@@ -249,7 +303,7 @@ class SunoMusic(BaseTool):
             elapsed += self._POLL_INTERVAL
 
             response = requests.get(
-                f"{self._BASE_URL}/generate/record-info",
+                f"{base_url}/generate/record-info",
                 params={"taskId": task_id},
                 headers={"Authorization": f"Bearer {api_key}"},
                 timeout=30,
